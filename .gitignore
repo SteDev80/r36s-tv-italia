@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.log
+channels*.conf
+channels.scanning
+frequenze-trovate.conf
+player.sock
+build/
+*.ko
+*.tar.gz
+.env
+.env.*
