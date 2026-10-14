@@ -13,6 +13,11 @@ bash drivers/build.sh
 
 Output in `build/modules`. I moduli DVB sono dvb-core, af9033, it913x, dvb_usb_v2 e dvb-usb-af9035.
 r8152 è il driver Ethernet aggiornato per Realtek RTL8153 USB 0bda:8153, revisione 0x6010.
+Sono inclusi anche i moduli Hauppauge Nova-T Stick USB `2040:7070`, dib0700 e dipendenze,
+compreso dib7000p. La patch `dib0700-rc-api.patch` aggiorna i nomi della API RC agli
+header del kernel; lo script la applica prima della compilazione.
+Serve `/lib/firmware/dvb-usb-dib0700-1.20.fw`, già presente sulla console verificata.
+Caricamento dei moduli verificato; ricezione del tuner Hauppauge non verificata.
 Il kernel originale è privo di tracing/KALLSYMS; build.config conserva le impostazioni usate.
 La configurazione originale completa non è disponibile, quindi verificare prima di caricare
 su una console differente. Module.symvers originale non disponibile; MODVERSIONS disabilitato.

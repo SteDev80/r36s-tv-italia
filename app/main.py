@@ -9,10 +9,14 @@ import array
 import fcntl
 import json
 import socket
+import re
+import struct
+from urllib.parse import urlparse
 from pathlib import Path
 os.environ['SDL_VIDEODRIVER'] = 'dummy'
 os.environ['SDL_AUDIODRIVER'] = 'dummy'
 import pygame
+from recording import Recorder, mpv_command
 
 
 class ConsoleDisplay:
@@ -36,6 +40,8 @@ class ConsoleDisplay:
             ('SDL_Quit', [], None)]:
             fn = getattr(api, name)
             fn.argtypes, fn.restype = args, result
+        api.SDL_QuitSubSystem.argtypes = [C.c_uint]
+        api.SDL_QuitSubSystem.restype = None
         os.environ.pop('SDL_VIDEODRIVER', None)
         if api.SDL_Init(32) != 0:
             raise RuntimeError(api.SDL_GetError().decode())
@@ -55,12 +61,112 @@ class ConsoleDisplay:
         self.sdl.SDL_DestroyTexture(self.texture)
         self.sdl.SDL_DestroyRenderer(self.renderer)
         self.sdl.SDL_DestroyWindow(self.window)
-        self.sdl.SDL_Quit()
+        self.sdl.SDL_QuitSubSystem(32)
 
 ROOT = Path(__file__).resolve().parent
 CHANNELS = ROOT / 'channels.conf'
 LOG = ROOT / 'scansione.log'
 PLAYER_SOCKET = ROOT / 'player.sock'
+PLAYLIST_DIR = Path('/roms/playlists')
+
+
+def playlist_files():
+    result = set()
+    for folder in (PLAYLIST_DIR, ROOT / 'playlists'):
+        if folder.is_dir():
+            result.update(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ('.m3u', '.m3u8'))
+    return sorted(result, key=lambda p: (p.name.casefold(), str(p)))
+
+
+def read_playlist(path):
+    data = path.read_bytes()
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        text = data.decode('cp1252', errors='replace')
+    if any(line.strip().startswith('#EXT-X-') for line in text.splitlines()):
+        return [{'name': path.stem, 'kind': 'tv', 'url': str(path.resolve())}]
+    result, name, metadata = [], '', ''
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.upper().startswith('#EXTINF:'):
+            match = re.match(r'^#EXTINF:(?:[^,"\r\n]|"[^"]*")*,(.*)$', line, re.I)
+            name = match.group(1).strip() if match else ''
+            metadata = line
+        elif not line.startswith('#'):
+            url = line if urlparse(line).scheme else str((path.parent / line).resolve())
+            audio = bool(re.search(r'radio\s*=\s*"(?:true|1)"|group-title\s*=\s*"radio"', metadata, re.I))
+            audio = audio or Path(urlparse(url).path).suffix.lower() in ('.mp3', '.aac', '.ogg', '.wav', '.flac')
+            result.append({'name': name or 'Canale {}'.format(len(result) + 1),
+                           'kind': 'radio' if audio else 'tv', 'url': url})
+            name, metadata = '', ''
+    return result
+
+
+class LinuxButtons:
+    """Read physical joystick buttons independently of the video window focus."""
+    def __init__(self):
+        self.fd = None
+        self.buttons = {}
+        self.retry_at = 0
+
+    def poll(self):
+        if self.fd is None:
+            if time.monotonic() < self.retry_at:
+                return []
+            try:
+                self.fd = os.open('/dev/input/js0', os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                self.retry_at = time.monotonic() + 1
+                return []
+        result = []
+        try:
+            while True:
+                try:
+                    packet = os.read(self.fd, 8)
+                except BlockingIOError:
+                    break
+                if len(packet) != 8:
+                    raise OSError('Joystick disconnected')
+                _, value, kind, number = struct.unpack('<IhBB', packet)
+                if kind & 0x7f == 1:
+                    self.buttons[number] = bool(value)
+                    if value and not kind & 0x80:
+                        result.append(number)
+        except OSError:
+            self.close()
+            self.retry_at = time.monotonic() + 1
+        return result
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = None
+        self.buttons.clear()
+
+
+def held_direction(pads, direct=None):
+    up = down = False
+    keys = pygame.key.get_pressed()
+    up, down = bool(keys[pygame.K_UP]), bool(keys[pygame.K_DOWN])
+    if direct and direct.fd is not None:
+        up = up or direct.buttons.get(8, False)
+        down = down or direct.buttons.get(9, False)
+        return 'up' if up and not down else 'down' if down and not up else None
+    for pad in pads:
+        try:
+            if pad.get_numbuttons() > 9:
+                up = up or bool(pad.get_button(8))
+                down = down or bool(pad.get_button(9))
+            for index in range(pad.get_numhats()):
+                vertical = pad.get_hat(index)[1]
+                up = up or vertical > 0
+                down = down or vertical < 0
+        except pygame.error:
+            pass
+    return 'up' if up and not down else 'down' if down and not up else None
 
 
 def signal_info():
@@ -149,6 +255,7 @@ def name_scan_file():
 def main():
     pygame.init()
     pygame.joystick.init()
+    direct_buttons = LinuxButtons()
     pads = []
     for i in range(pygame.joystick.get_count()):
         pad = pygame.joystick.Joystick(i)
@@ -174,8 +281,13 @@ def main():
     font = pygame.font.Font(None, 28)
     small = pygame.font.Font(None, 22)
     clock = pygame.time.Clock()
-    menu = ['Cerca canali in Italia', 'Canali TV', 'Canali radio', 'Rileggi nomi dei canali', 'Esci']
+    menu = ['Cerca canali in Italia', 'Canali TV', 'Canali radio', 'Playlist M3U', 'Rileggi nomi dei canali', 'Esci']
     list_kind = 'tv'
+    playlist_items = []
+    source_playlist = False
+    playlist_selected = 0
+    playback_radio = False
+    playback_stopped = False
     playing_name = ''
     selected = 0
     mode = 'menu'
@@ -191,14 +303,43 @@ def main():
     offset = 0
     level, signal_label = None, 'In attesa'
     last_signal = 0
+    recorder = Recorder(PLAYER_SOCKET, '/roms/recordings')
+    osd_open = False
+    osd_selected = 0
+    osd_message = ''
+    last_osd = 0
+    last_osd_toggle = 0
+    repeat_direction = None
+    repeat_at = 0
     try:
         while running:
+            try:
+                notice = recorder.poll()
+                if notice:
+                    osd_message = message = notice
+            except (OSError, RuntimeError) as exc:
+                osd_message = str(exc)
             if time.monotonic() - last_signal >= 1:
                 level, signal_label = signal_info()
                 last_signal = time.monotonic()
-                if player:
+                if player and not source_playlist and not osd_open and not recorder.label():
                     player_signal(signal_text(level, signal_label))
+            osd_choices = ['Registra audio MP3', 'Registra video MP4', 'Ferma e salva', 'Chiudi menu']
+            if player and mode == 'play' and time.monotonic() - last_osd > 0.25:
+                if osd_open:
+                    text = 'REGISTRAZIONE\n' + '\n'.join(('> ' if i == osd_selected else '  ') + s for i, s in enumerate(osd_choices))
+                    text += '\nSu/Giu: scegli  A: conferma  B: chiudi\n' + recorder.label() + '\n' + osd_message[:52]
+                    player_signal(text)
+                elif recorder.label():
+                    player_signal(recorder.label() + ' | Start: menu')
+                last_osd = time.monotonic()
             if player and player.poll() is not None:
+                if recorder.active:
+                    try:
+                        osd_message = recorder.stop(player_running=False)
+                    except (OSError, RuntimeError) as exc:
+                        osd_message = str(exc)
+                osd_open = False
                 code = player.returncode
                 player_log.close()
                 player_log = None
@@ -206,7 +347,7 @@ def main():
                 if console is None:
                     console = ConsoleDisplay()
                 mode = 'list'
-                message = 'Riproduzione terminata.' if code == 0 else 'Errore TV: controlla riproduzione.log.'
+                message = 'Riproduzione interrotta.' if playback_stopped else 'Riproduzione terminata.' if code == 0 else 'Errore player: controlla riproduzione.log.'
             if process and process.poll() is not None:
                 code = process.returncode
                 for h in handles:
@@ -222,20 +363,105 @@ def main():
                     message = 'Nessun risultato salvato. Controlla antenna e log.'
                 process = None
                 mode = 'menu'
-            for event in pygame.event.get():
+            events = pygame.event.get()
+            raw_buttons = direct_buttons.poll()
+            if direct_buttons.fd is not None:
+                events = [e for e in events if e.type not in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP, pygame.JOYHATMOTION)]
+                events.extend(pygame.event.Event(pygame.JOYBUTTONDOWN, button=b) for b in raw_buttons)
+            held = held_direction(pads, direct_buttons) if mode in ('menu', 'list', 'playlists') or osd_open else None
+            now = time.monotonic()
+            if held != repeat_direction:
+                repeat_direction = held
+                repeat_at = now + 0.35
+            elif held and now >= repeat_at:
+                events.append(pygame.event.Event(pygame.USEREVENT, action=held))
+                repeat_at = now + 0.08
+            for event in events:
                 action = None
                 if event.type == pygame.QUIT:
                     running = False
                 elif event.type == pygame.KEYDOWN:
                     action = {pygame.K_UP: 'up', pygame.K_DOWN: 'down',
                               pygame.K_RETURN: 'ok', pygame.K_ESCAPE: 'back'}.get(event.key)
+                    if event.key == pygame.K_TAB:
+                        action = 'osd'
                 elif event.type == pygame.JOYBUTTONDOWN:
-                    action = {8: 'up', 9: 'down', 1: 'ok', 13: 'ok', 0: 'back'}.get(event.button)
+                    action = {8: 'up', 9: 'down', 1: 'ok', 13: 'ok', 0: 'back',
+                              4: 'page_down', 5: 'page_down'}.get(event.button)
+                    if event.button in (6, 7):
+                        action = 'osd'
+                    if event.button == 13:
+                        action = 'osd'
                 elif event.type == pygame.JOYHATMOTION:
                     action = 'up' if event.value[1] > 0 else 'down' if event.value[1] < 0 else None
+                elif event.type == pygame.USEREVENT:
+                    action = getattr(event, 'action', None)
+                if action == 'osd':
+                    if time.monotonic() - last_osd_toggle < 0.25:
+                        continue
+                    last_osd_toggle = time.monotonic()
+                    osd_open = not osd_open
+                    osd_selected = 0
+                    osd_message = '' if player else 'Avvia un canale con A prima di registrare.'
+                    if not osd_open:
+                        player_signal('')
+                    continue
+                if osd_open:
+                    if action == 'up':
+                        osd_selected = (osd_selected - 1) % len(osd_choices)
+                    elif action == 'down':
+                        osd_selected = (osd_selected + 1) % len(osd_choices)
+                    elif action == 'back':
+                        osd_open = False
+                        player_signal('')
+                    elif action == 'ok':
+                        try:
+                            if osd_selected == 3:
+                                osd_open = False
+                                player_signal('')
+                            elif not player or player.poll() is not None:
+                                osd_message = 'Avvia un canale con A prima di registrare.'
+                            elif osd_selected == 0:
+                                osd_message = recorder.start(playing_name, 'mp3')
+                            elif osd_selected == 1:
+                                if playback_radio:
+                                    osd_message = 'Canale radio: scegli audio MP3.'
+                                else:
+                                    osd_message = recorder.start(playing_name, 'mp4')
+                            elif osd_selected == 2:
+                                osd_message = recorder.stop()
+                        except (OSError, RuntimeError) as exc:
+                            osd_message = str(exc)
+                    continue
                 if mode in ('play', 'radio'):
                     if action == 'back':
+                        if recorder.active:
+                            try:
+                                message = recorder.stop()
+                            except (OSError, RuntimeError) as exc:
+                                message = str(exc)
+                                continue
+                        playback_stopped = True
                         stop_scan(player)
+                elif mode == 'playlists':
+                    files = playlist_files()
+                    if action == 'back':
+                        mode = 'menu'
+                    elif action == 'down':
+                        playlist_selected = min(max(0, len(files) - 1), playlist_selected + 1)
+                    elif action == 'up':
+                        playlist_selected = max(0, playlist_selected - 1)
+                    elif action == 'page_down':
+                        playlist_selected = min(max(0, len(files) - 1), playlist_selected + 7)
+                    elif action == 'ok' and files:
+                        playlist_selected = min(playlist_selected, len(files) - 1)
+                        try:
+                            playlist_items = read_playlist(files[playlist_selected])
+                            source_playlist = True
+                            mode, offset = 'list', 0
+                            message = '{} elementi nella playlist'.format(len(playlist_items))
+                        except OSError:
+                            message = 'Impossibile leggere la playlist.'
                 elif mode == 'scan':
                     if action == 'back':
                         stop_scan(process)
@@ -246,30 +472,40 @@ def main():
                         mode = 'menu'
                         message = 'Ricerca annullata. Elenco precedente conservato.'
                 elif mode == 'list':
+                    items = playlist_items if source_playlist else [e for e in channel_entries() if e['kind'] == list_kind]
                     if action == 'back':
-                        mode = 'menu'
+                        mode = 'playlists' if source_playlist else 'menu'
                     elif action == 'down':
-                        offset = min(max(0, len(channel_names(kind=list_kind)) - 1), offset + 1)
+                        offset = min(max(0, len(items) - 1), offset + 1)
                     elif action == 'up':
                         offset = max(0, offset - 1)
-                    elif action == 'ok' and channel_names(kind=list_kind):
-                        if not Path('/dev/dvb/adapter0/frontend0').exists():
+                    elif action == 'page_down':
+                        offset = min(max(0, len(items) - 1), offset + 8)
+                    elif action == 'ok' and items:
+                        if not source_playlist and not Path('/dev/dvb/adapter0/frontend0').exists():
                             message = 'Tuner assente: collega la chiavetta DVB-T.'
                         else:
-                            name = channel_names(kind=list_kind)[offset]
+                            item = items[min(offset, len(items) - 1)]
+                            name = item['name']
+                            playback_radio = item['kind'] == 'radio'
+                            url = item['url'] if source_playlist else 'dvb://' + name
                             playing_name = name
-                            if list_kind == 'tv':
+                            osd_open = False
+                            osd_message = ''
+                            playback_stopped = False
+                            if not playback_radio:
                                 console.close()
                                 console = None
                             player_log = (ROOT / 'riproduzione.log').open('w')
                             try:
-                                options = ['--vid=no', '--force-window=no'] if list_kind == 'radio' else ['--fullscreen']
+                                options = ['--vid=no', '--force-window=no'] if playback_radio else ['--fullscreen']
+                                options += ['--network-timeout=15'] if source_playlist else ['--dvbin-file=' + str(CHANNELS), '--dvbin-timeout=15']
                                 player = subprocess.Popen(['/usr/bin/mpv', '--no-config', '--no-terminal',
-                                    '--vo=sdl', '--ao=alsa', '--hwdec=no', '--dvbin-file=' + str(CHANNELS),
-                                    '--input-ipc-server=' + str(PLAYER_SOCKET), '--osd-align-y=top', '--osd-font-size=18',
-                                    '--dvbin-timeout=15'] + options + ['dvb://' + name], stdout=player_log,
+                                    '--vo=sdl', '--ao=alsa', '--hwdec=no',
+                                    '--input-ipc-server=' + str(PLAYER_SOCKET), '--osd-align-y=top', '--osd-font-size=32',
+                                    ] + options + ['--', url], stdout=player_log,
                                     stderr=subprocess.STDOUT, start_new_session=True)
-                                mode = 'radio' if list_kind == 'radio' else 'play'
+                                mode = 'radio' if playback_radio else 'play'
                             except OSError as exc:
                                 player_log.close()
                                 player_log = None
@@ -283,14 +519,19 @@ def main():
                 elif action == 'back':
                     running = False
                 elif action == 'ok':
-                    if selected == 4:
+                    if selected == 5:
                         running = False
                     elif selected in (1, 2):
+                        source_playlist = False
+                        message = ''
                         list_kind = 'tv' if selected == 1 else 'radio'
                         mode, offset = 'list', 0
+                    elif selected == 3:
+                        mode, playlist_selected = 'playlists', 0
+                        message = ''
                     elif not Path('/dev/dvb/adapter0/frontend0').exists():
                         message = 'Tuner assente: collega la chiavetta DVB-T.'
-                    elif selected == 3:
+                    elif selected == 4:
                         if not channel_names():
                             message = 'Prima esegui una ricerca canali.'
                         else:
@@ -337,13 +578,13 @@ def main():
             if mode == 'menu':
                 for i, label in enumerate(menu):
                     color = (91, 209, 168) if i == selected else (220, 228, 238)
-                    screen.blit(font.render(('> ' if i == selected else '  ') + label, True, color), (32, 140 + i * 44))
+                    screen.blit(font.render(('> ' if i == selected else '  ') + label, True, color), (32, 134 + i * 38))
                 screen.blit(small.render(message[:68], True, (248, 206, 130)), (24, 376))
-                help_text = 'Su/Giu: scegli   A/Start: conferma   B: esci'
+                help_text = 'Su/Giu: scegli   A: conferma   Start: OSD   B: esci'
             elif mode == 'list':
-                names = channel_names(kind=list_kind)
+                names = [e['name'] for e in playlist_items] if source_playlist else channel_names(kind=list_kind)
                 if not names:
-                    names = ['Nessuna radio trovata.' if list_kind == 'radio' else 'Nessun canale TV trovato.']
+                    names = ['Playlist vuota.' if source_playlist else 'Nessuna radio trovata.' if list_kind == 'radio' else 'Nessun canale TV trovato.']
                 start = (offset // 8) * 8
                 for i, name in enumerate(names[start:start + 8]):
                     active = start + i == offset
@@ -351,11 +592,24 @@ def main():
                     color = (91, 209, 168) if active else (220, 228, 238)
                     screen.blit(font.render(label[:48], True, color), (24, 126 + i * 32))
                 screen.blit(small.render(message[:65], True, (248, 206, 130)), (24, 404))
-                help_text = 'Su/Giu: scegli   A: ascolta   B: torna' if list_kind == 'radio' else 'Su/Giu: scegli   A: guarda TV   B: torna'
+                help_text = 'Su/Giu: scegli   L1/R1: pagina giu   A: avvia   B: torna'
+            elif mode == 'playlists':
+                files = playlist_files()
+                screen.blit(small.render('Copia file .m3u/.m3u8 in /roms/playlists', True, (242, 205, 141)), (24, 126))
+                start = (playlist_selected // 7) * 7
+                for i, path in enumerate(files[start:start + 7]):
+                    active = start + i == playlist_selected
+                    color = (91, 209, 168) if active else (220, 228, 238)
+                    screen.blit(font.render(('> ' if active else '  ') + path.name[:42], True, color), (24, 168 + i * 30))
+                if not files:
+                    screen.blit(font.render('Nessuna playlist presente.', True, (220, 228, 238)), (24, 184))
+                screen.blit(small.render(message[:65], True, (248, 206, 130)), (24, 404))
+                help_text = 'L1/R1: pagina giu   Su/Giu: scegli   A: apri   B: torna'
             elif mode == 'radio':
                 screen.blit(font.render('Radio in ascolto', True, (91, 209, 168)), (24, 154))
                 screen.blit(title.render(playing_name[:34], True, (242, 205, 141)), (24, 212))
-                help_text = 'B: interrompi e torna alle radio'
+                screen.blit(small.render(recorder.label(), True, (248, 100, 80)), (24, 276))
+                help_text = 'Start: menu registrazione   B: torna alle radio'
             else:
                 elapsed = int(time.monotonic() - started)
                 screen.blit(font.render('Ricerca Italia in corso: {} min {} s'.format(elapsed // 60, elapsed % 60), True, (91, 209, 168)), (24, 130))
@@ -365,11 +619,23 @@ def main():
                     for i, line in enumerate(lines):
                         screen.blit(small.render(line[-76:], True, (170, 191, 212)), (24, 210 + i * 25))
                 help_text = 'B: annulla, conserva i canali precedenti'
+            if osd_open:
+                panel = pygame.Surface((592, 284), pygame.SRCALPHA, 32)
+                panel.fill((8, 10, 16, 235))
+                screen.blit(panel, (24, 120))
+                screen.blit(font.render('REGISTRAZIONE', True, (242, 205, 141)), (40, 132))
+                for i, label in enumerate(osd_choices):
+                    color = (91, 209, 168) if i == osd_selected else (220, 228, 238)
+                    screen.blit(font.render(('> ' if i == osd_selected else '  ') + label, True, color), (40, 180 + i * 38))
+                screen.blit(small.render(recorder.label(), True, (248, 100, 80)), (40, 344))
+                screen.blit(small.render(osd_message[:66], True, (242, 205, 141)), (40, 374))
+                help_text = 'Su/Giu: scegli  A: conferma  B/Start: chiudi menu'
             bar_color = (91, 209, 168) if 'Agganciato' in signal_label else (248, 206, 130)
             pygame.draw.rect(screen, (48, 62, 78), (24, 424, 100, 10))
-            if level is not None:
+            if level is not None and not (source_playlist and mode in ('list', 'radio')):
                 pygame.draw.rect(screen, bar_color, (24, 424, level, 10))
-            screen.blit(small.render(signal_text(level, signal_label)[:65], True, bar_color), (134, 418))
+            signal_label_text = 'Playlist: streaming via rete o file locale' if source_playlist and mode in ('list', 'radio') else signal_text(level, signal_label)
+            screen.blit(small.render(signal_label_text[:65], True, bar_color), (134, 418))
             screen.blit(small.render(help_text, True, (170, 191, 212)), (24, 452))
             display.blit(screen, (0, 0))
             pygame.display.flip()
@@ -383,12 +649,18 @@ def main():
                 running = False
     finally:
         stop_scan(process)
+        if recorder.active:
+            try:
+                recorder.stop(player_running=bool(player and player.poll() is None))
+            except (OSError, RuntimeError):
+                pass
         stop_scan(player)
         if player_log:
             player_log.close()
         for h in handles:
             h.close()
         pygame.quit()
+        direct_buttons.close()
         if console:
             console.close()
 
